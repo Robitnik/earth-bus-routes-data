@@ -73,7 +73,7 @@ import wave
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.13.1"
+VERSION = "0.13.2"
 APP = "earth-bus-routes-data"
 PORT = 47630
 UA = f"{APP}/{VERSION} (+https://github.com/Robitnik/earth-bus-routes)"   # Overpass refuses clients without one
@@ -2711,8 +2711,12 @@ EXPAND = {
     "uk": [(r"\bвул\.\s*", "вулиця "), (r"\bпл\.\s*", "площа "), (r"\b(?:просп|пр-т|пр)\.\s*", "проспект "),
            (r"\b(?:бульв|б-р)\.\s*", "бульвар "), (r"\bпров\.\s*", "провулок "), (r"\bм-н\b\.?\s*", "мікрорайон "),
            (r"\bАС\b", "автостанція"), (r"\bзал\.\s*вокз\.?", "залізничний вокзал"), (r"\bс\.\s+", "село "), (r"\bсмт\.?\s+", "селище ")],
-    "cs": [(r"\bnám\.\s*", "náměstí "), (r"\baut\.\s*st\.?|\bAS\b", "autobusové stanoviště"), (r"\bžel\.\s*st\.?", "železniční stanice"),
-           (r"\bžel\.\s*zast\.?", "železniční zastávka"), (r"\bhl\.\s*n\.?", "hlavní nádraží"), (r"\brozc\.\s*", "rozcestí "),
+    # (the national timetables' short forms: "aut.st." is the bus station, said "autobusová stanice"; the player, 2026-11-29:
+    # "stanoviště instead of stanice")
+    "cs": [(r"\bnám\.\s*", "náměstí "), (r"\bÚAN\b", "ústřední autobusové nádraží"), (r"\baut\.\s*nádr\.?|\bAN\b", "autobusové nádraží"),
+           (r"\baut\.\s*st\.?|\bAS\b", "autobusová stanice"), (r"\bžel\.\s*st\.?|\bžst\.?", "železniční stanice"),
+           (r"\bžel\.\s*zast\.?", "železniční zastávka"), (r"\bhl\.\s*n(?:ádr)?\.?(?!\w)", "hlavní nádraží"), (r"\bnádr\.", "nádraží"),
+           (r"\bzast\.", "zastávka"), (r"\brozc\.\s*", "rozcestí "),
            (r"\bsídl\.\s*", "sídliště "), (r"\bnem\.\s*", "nemocnice "), (r"\bkřiž\.\s*", "křižovatka "), (r"\bZŠ\b", "základní škola"),
            (r"\bMŠ\b", "mateřská škola"), (r"\b(?:OÚ|ObÚ)\b", "obecní úřad"), (r"\bMěÚ\b", "městský úřad"), (r"\bhost\.\s*", "hostinec "),
            (rf"\bn\.\s*(?=[{_UP}])", "nad "), (rf"\bp\.\s*(?=[{_UP}])", "pod "), (r"\bMet\.", "Metují"), (r"\bOrl\.", "Orlicí"),
