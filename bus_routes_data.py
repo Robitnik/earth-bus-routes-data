@@ -77,7 +77,7 @@ import wave
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.14.0"
+VERSION = "0.14.1"
 APP = "earth-bus-routes-data"
 PORT = 47630
 UA = f"{APP}/{VERSION} (+https://github.com/Robitnik/earth-bus-routes)"   # Overpass refuses clients without one
@@ -2366,7 +2366,9 @@ class RouteDb:
             members.append({"type": "node", "ref": s["s"], "role": s.get("r", ""), "lat": s["la"], "lon": s["lo"]})
             if s["s"] not in seen:
                 seen.add(s["s"])
-                st = {"n": s.get("n"), "k": "p", "q": s.get("q")}
+                # the stop position on the road (role "stop") is not a platform: tagged so, the mod took both for stops
+                kind = "x" if str(s.get("r", "")).startswith("stop") else "p"
+                st = {"n": s.get("n"), "k": kind, "q": s.get("q")}
                 elements.append({"type": "node", "id": s["s"], "lat": s["la"], "lon": s["lo"], "tags": self.stop_tags(st)})
         tags = dict(rec["t"])
         tags.update({"type": "route", "route": rec.get("mode", "bus"), "bus_routes:source": "routedb"})
