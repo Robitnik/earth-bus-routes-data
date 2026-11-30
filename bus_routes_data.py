@@ -23,6 +23,10 @@ bus stops and bus routes the mod wants, keeps the answers on disk and hands them
   GET /v1/shift?pid=..&start=..&day=..&mins=..   a shift: the trip of timetable pattern `pid` leaving at `start` (s from
                                         midnight), then the trips that follow it for `mins` minutes (chained at the termini)
   GET /v1/depot?lat=..&lon=..           the bus depot within 10 km of a point, else the nearest bus station: {"depot": {..} | null}
+  GET /v1/pois?lat=..&lon=..[&lang=..|&cc=..&ui=..]
+                                        sights within 22 km (ranked, each with what a tour guide says about it in the language of
+                                        the country: kind, year, or the first sentences of its Wikipedia article), schools within
+                                        15 km and venues (churches, halls, stadiums, stations, hotels) within 22 km (plan 014)
   GET /v1/status                        what it did lately (for the Add-ons page's log)
   GET /v1/db                            the state of the route database (lines and stops prepared in advance, see below)
   GET /v1/connections?sid=..|lat=..&lon=..&t=..&day=..&win=8[&ref=..]
@@ -43,7 +47,7 @@ from it (one small file each, no map server asked, no timetables downloaded). El
 points to another copy (a folder on this computer for hand-edited data).
 Run it from BeamNG.Earth's Add-ons page (a "companion"), or by hand: python bus_routes_data.py [--port N] [--cache DIR]
 
-Map data (c) OpenStreetMap contributors, ODbL. Towns (c) GeoNames, CC BY 4.0. Standard library only. MIT licence.
+Map data (c) OpenStreetMap contributors, ODbL. Towns (c) GeoNames, CC BY 4.0. Texts of sights from Wikipedia, CC BY-SA 4.0. Standard library only. MIT licence.
 """
 import argparse
 import array
@@ -73,7 +77,7 @@ import wave
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.13.2"
+VERSION = "0.14.0"
 APP = "earth-bus-routes-data"
 PORT = 47630
 UA = f"{APP}/{VERSION} (+https://github.com/Robitnik/earth-bus-routes)"   # Overpass refuses clients without one
@@ -2460,7 +2464,7 @@ def post_overpass(url, query):
     return body.decode("utf-8")
 
 
-def fetch_upstream(query, mirrors=None, sender=None, sleep=time.sleep, clock=time.monotonic, rounds=2):
+def fetch_upstream(query, mirrors=None, sender=None, sleep=time.sleep, clock=time.monotonic, rounds=2, budget=None):
     """The answer's text from the first mirror that gives a good one; raises RuntimeError with every failure when none."""
     global _last_call
     mirrors = mirrors or MIRRORS
@@ -2468,7 +2472,7 @@ def fetch_upstream(query, mirrors=None, sender=None, sleep=time.sleep, clock=tim
     errors = []
     token = ACTIVITY.begin("overpass", label_of(getattr(CURRENT, "label", "")))
     try:
-        return _fetch_upstream(query, mirrors, sender, sleep, clock, rounds, errors, token)
+        return _fetch_upstream(query, mirrors, sender, sleep, clock, rounds, errors, token, budget)
     finally:
         ACTIVITY.end(token)
 
@@ -2483,9 +2487,9 @@ def _wait_turn(deadline, clock):
             raise RuntimeError(f"the public servers were busy for {BUDGET_S} s (still in the queue)")
 
 
-def _fetch_upstream(query, mirrors, sender, sleep, clock, rounds, errors, token):
+def _fetch_upstream(query, mirrors, sender, sleep, clock, rounds, errors, token, budget=None):
     global _last_call
-    deadline = clock() + BUDGET_S
+    deadline = clock() + (budget or BUDGET_S)       # (a caller with a way round may give it less: /v1/pois)
     _wait_turn(deadline, clock)
     try:
         for n, url in enumerate(mirrors * rounds):
@@ -2494,7 +2498,7 @@ def _fetch_upstream(query, mirrors, sender, sleep, clock, rounds, errors, token)
                 raise Abandoned("nobody waits for it any more")
             left = deadline - clock()
             if left < 5:
-                errors.append(f"the {BUDGET_S} s limit")
+                errors.append(f"the {budget or BUDGET_S} s limit")
                 break
             CURRENT.attempt_timeout = min(TIMEOUT_S, left)
             ACTIVITY.update(token, state="running", mirror=n % len(mirrors) + 1, of=len(mirrors))
@@ -2703,7 +2707,40 @@ PHRASES = {
               "nextEnd": "Next stop: {s}. This bus terminates there."},
     "en_US": {"at": "{s}.", "end": "{s}. This is the last stop.", "next": "Next stop: {s}.", "nextEnd": "Next stop: {s}, the last stop."},
 }
-SAY_KINDS = ("at", "end", "next", "nextEnd")
+# "detour" (0.13.3, plan 012): the dispatcher sent the bus round a closed road; {s} is the stops it does not call at (several names
+# joined by commas), said once when the detour begins. Worded so one stop or three read the same.
+DETOUR = {
+    "uk": "Увага! Через перекриття дороги автобус їде об'їздом і тимчасово не зупиняється: {s}.",
+    "cs": "Pozor, z důvodu uzavírky jede autobus objížďkou. Bez obsluhy zastávek: {s}.",
+    "sk": "Pozor, z dôvodu uzávierky ide autobus obchádzkou. Bez obsluhy zastávok: {s}.",
+    "pl": "Uwaga, z powodu zamknięcia drogi autobus jedzie objazdem. Nie obsługuje przystanków: {s}.",
+    "de": "Achtung: Wegen einer Straßensperrung fährt der Bus eine Umleitung. Nicht bedient werden: {s}.",
+    "de_AT": "Achtung: Wegen einer Straßensperre fährt der Bus eine Umleitung. Nicht bedient werden: {s}.",
+    "hu": "Figyelem! Útlezárás miatt a busz terelőúton közlekedik. Nem érinti: {s}.",
+    "ro": "Atenție! Din cauza închiderii drumului, autobuzul circulă pe un traseu ocolitor. Nu oprește în stațiile: {s}.",
+    "fr": "Attention : en raison d'une fermeture de route, le bus est dévié. Arrêts non desservis : {s}.",
+    "nl": "Let op: wegens een wegafsluiting rijdt de bus een omleiding. Niet bediend: {s}.",
+    "nl_BE": "Let op: wegens een wegafsluiting rijdt de bus een omleiding. Niet bediend: {s}.",
+    "it": "Attenzione: per la chiusura della strada l'autobus è deviato. Fermate non servite: {s}.",
+    "es": "Atención: por un corte de calle, el autobús circula desviado. Paradas sin servicio: {s}.",
+    "pt": "Atenção: devido ao corte da estrada, o autocarro segue um desvio. Paragens sem serviço: {s}.",
+    "sv": "Observera: på grund av en avstängd väg kör bussen en omväg. Trafikeras inte: {s}.",
+    "da": "Bemærk: på grund af en spærret vej kører bussen en omvej. Betjenes ikke: {s}.",
+    "no": "Merk: på grunn av en stengt vei kjører bussen en omkjøring. Betjenes ikke: {s}.",
+    "fi": "Huomio: tiesulun vuoksi bussi ajaa kiertotietä. Ei pysähdy: {s}.",
+    "et": "Tähelepanu: teesulu tõttu sõidab buss ümbersõiduga. Ei peatu: {s}.",
+    "lv": "Uzmanību! Ceļa slēgšanas dēļ autobuss brauc pa apvedceļu. Neapstājas: {s}.",
+    "lt": "Dėmesio! Dėl uždaryto kelio autobusas važiuoja aplinkkeliu. Nestoja: {s}.",
+    "sl": "Pozor! Zaradi zaprte ceste avtobus vozi po obvozu. Ne ustavlja na: {s}.",
+    "hr": "Pozor! Zbog zatvorene ceste autobus vozi obilaznicom. Ne staje na: {s}.",
+    "bg": "Внимание! Поради затворен път автобусът се движи по обходен маршрут. Не спира на: {s}.",
+    "el": "Προσοχή! Λόγω κλεισίματος του δρόμου το λεωφορείο κινείται από παράκαμψη. Δεν εξυπηρετούνται: {s}.",
+    "en_GB": "Please note: because of a road closure, this bus is on diversion. It will not call at {s}.",
+    "en_US": "Attention: due to a road closure, this bus is on a detour and will not stop at {s}.",
+}
+for _lang, _text in DETOUR.items():
+    PHRASES[_lang]["detour"] = _text
+SAY_KINDS = ("at", "end", "next", "nextEnd", "detour")
 SAY_MAX_CHARS = 300
 # the short forms of stop names, read out in full (a voice reads "nám." as "nam"): [(pattern, replacement)] per language
 _UP = "A-ZÁÄČĎÉĚÍĹĽŇÓÔŔŘŠŤÚŮÝŽ"
@@ -3552,6 +3589,7 @@ DEPOT_CELL_DEG = 0.05
 FEATURES.extend(["shift", "depot"])
 FEATURES.append("routecached")
 FEATURES.extend(["source", "export"])
+FEATURES.append("saydetour")      # /v1/say?kind=detour: the bus is sent round a closed road (0.13.3, plan 012)
 FEATURES.append("voice")          # /v1/voice (the voice of a country, downloaded while asked), /v1/say (a WAV): the stop announcer (0.13)        # ?src=auto|db|live on nearby and route (0.12); POST /v1/export (0.12)
 FEATURES.append("nearbycached")    # /v1/nearby?..&cached=1: from this computer only (0.10.3)      # /v1/route?id=..&cached=1: from this computer only (0.10.1)
 
@@ -3712,6 +3750,648 @@ def find_depot(service, lat, lon):
     return service.get(depot_key(lat, lon), depot_query(slat, slon), post=lambda t: pick_depot(t, slat, slon))
 
 
+# ---- special trips (plan 014): sights for a sightseeing tour, schools for a school run, venues for charters -----------------
+# One Overpass request per ~5 km cell (kept a week like any answer) brings the three lists; the sights get a short text for the
+# tour guide in the language of the country: their kind and year from the map's tags, or the first sentences of their Wikipedia
+# article in that language (Wikipedia's REST summary; kept a month; text CC BY-SA, the mod credits it where it shows the text).
+POIS_CELL_DEG = 0.05
+SIGHTS_M = 22000                  # a two-hour tour reaches this far
+SCHOOLS_M = 15000
+VENUES_M = 22000
+POIS_SIGHTS_MAX = 120
+POIS_SCHOOLS_MAX = 60
+POIS_VENUES_MAX = 40              # per kind of venue
+WIKI_TOP = 12                     # the sights of one answer whose Wikipedia summary is asked for (the best near the point)
+WIKI_BUDGET_S = 20                # every Wikipedia request of one answer together
+WIKI_TIMEOUT_S = 6
+WIKI_COOLDOWN_S = 120             # after Wikipedia could not be reached: not asked again for this long
+WIKI_TTL_S = 30 * 86400
+TOUR_TEXT_MAX = 280               # what the guide says about a sight (the voice takes at most SAY_MAX_CHARS)
+WIKI_CHARS = 220
+FEATURES.append("pois")           # /v1/pois (0.14)
+_wiki = {"down_until": 0.0}
+
+SIGHT_RANK = {"castle": 6, "palace": 5, "ruins": 4, "monastery": 4, "museum": 3, "church": 2, "memorial": 2, "viewpoint": 3,
+              "peak": 2, "sight": 3}
+# what the tour guide says round a sight's name, per language of the announcer (PHRASES): the kind, the year, a listed monument, the
+# height of a peak. A language without words here gets the name and the article's sentences only.
+TOUR_WORDS = {
+    "uk": {"intro": "Попереду {name}, {kind}.", "name": "Попереду {name}.", "year": "Споруджено {y} року.",
+           "heritage": "Це пам'ятка, що охороняється державою.", "ele": "Висота {e} метрів над рівнем моря.",
+           "kind": {"castle": "замок", "palace": "палац", "ruins": "руїни", "church": "храм", "monastery": "монастир", "museum": "музей",
+                    "memorial": "пам'ятник", "viewpoint": "оглядовий майданчик", "peak": "вершина", "sight": "пам'ятка"}},
+    "cs": {"intro": "Před námi {name}, {kind}.", "name": "Před námi {name}.", "year": "Postaveno roku {y}.",
+           "heritage": "Je to chráněná kulturní památka.", "ele": "Nadmořská výška {e} metrů.",
+           "kind": {"castle": "hrad", "palace": "zámek", "ruins": "zřícenina", "church": "kostel", "monastery": "klášter", "museum": "muzeum",
+                    "memorial": "památník", "viewpoint": "vyhlídka", "peak": "vrchol", "sight": "pamětihodnost"}},
+    "sk": {"intro": "Pred nami {name}, {kind}.", "name": "Pred nami {name}.", "year": "Postavené roku {y}.",
+           "heritage": "Je to chránená kultúrna pamiatka.", "ele": "Nadmorská výška {e} metrov.",
+           "kind": {"castle": "hrad", "palace": "kaštieľ", "ruins": "zrúcanina", "church": "kostol", "monastery": "kláštor", "museum": "múzeum",
+                    "memorial": "pamätník", "viewpoint": "vyhliadka", "peak": "vrchol", "sight": "pamätihodnosť"}},
+    "pl": {"intro": "Przed nami {name}, {kind}.", "name": "Przed nami {name}.", "year": "Rok budowy: {y}.",
+           "heritage": "To zabytek wpisany do rejestru.", "ele": "Wysokość {e} metrów nad poziomem morza.",
+           "kind": {"castle": "zamek", "palace": "pałac", "ruins": "ruiny", "church": "kościół", "monastery": "klasztor", "museum": "muzeum",
+                    "memorial": "pomnik", "viewpoint": "punkt widokowy", "peak": "szczyt", "sight": "zabytek"}},
+    "de": {"intro": "Vor uns: {name}, {kind}.", "name": "Vor uns: {name}.", "year": "Erbaut im Jahr {y}.",
+           "heritage": "Es steht unter Denkmalschutz.", "ele": "Höhe {e} Meter über dem Meer.",
+           "kind": {"castle": "Burg", "palace": "Schloss", "ruins": "Ruine", "church": "Kirche", "monastery": "Kloster", "museum": "Museum",
+                    "memorial": "Denkmal", "viewpoint": "Aussichtspunkt", "peak": "Gipfel", "sight": "Sehenswürdigkeit"}},
+    "hu": {"intro": "Előttünk: {name}, {kind}.", "name": "Előttünk: {name}.", "year": "Építés éve: {y}.",
+           "heritage": "Védett műemlék.", "ele": "Tengerszint feletti magassága {e} méter.",
+           "kind": {"castle": "vár", "palace": "kastély", "ruins": "rom", "church": "templom", "monastery": "kolostor", "museum": "múzeum",
+                    "memorial": "emlékmű", "viewpoint": "kilátó", "peak": "csúcs", "sight": "látnivaló"}},
+    "ro": {"intro": "În fața noastră: {name}, {kind}.", "name": "În fața noastră: {name}.", "year": "Anul construcției: {y}.",
+           "heritage": "Este monument istoric.", "ele": "Altitudine {e} metri.",
+           "kind": {"castle": "cetate", "palace": "palat", "ruins": "ruine", "church": "biserică", "monastery": "mănăstire", "museum": "muzeu",
+                    "memorial": "monument", "viewpoint": "punct de belvedere", "peak": "vârf", "sight": "obiectiv turistic"}},
+    "fr": {"intro": "Devant nous : {name}, {kind}.", "name": "Devant nous : {name}.", "year": "Construit en {y}.",
+           "heritage": "C'est un monument protégé.", "ele": "Altitude {e} mètres.",
+           "kind": {"castle": "château fort", "palace": "château", "ruins": "ruines", "church": "église", "monastery": "monastère",
+                    "museum": "musée", "memorial": "monument", "viewpoint": "point de vue", "peak": "sommet", "sight": "curiosité"}},
+    "it": {"intro": "Davanti a noi: {name}, {kind}.", "name": "Davanti a noi: {name}.", "year": "Costruito nel {y}.",
+           "heritage": "È un monumento tutelato.", "ele": "Altitudine {e} metri.",
+           "kind": {"castle": "castello", "palace": "palazzo", "ruins": "rovine", "church": "chiesa", "monastery": "monastero", "museum": "museo",
+                    "memorial": "monumento", "viewpoint": "belvedere", "peak": "vetta", "sight": "attrazione"}},
+    "es": {"intro": "Ante nosotros: {name}, {kind}.", "name": "Ante nosotros: {name}.", "year": "Construido en {y}.",
+           "heritage": "Es un monumento protegido.", "ele": "Altitud {e} metros.",
+           "kind": {"castle": "castillo", "palace": "palacio", "ruins": "ruinas", "church": "iglesia", "monastery": "monasterio",
+                    "museum": "museo", "memorial": "monumento", "viewpoint": "mirador", "peak": "cumbre", "sight": "lugar de interés"}},
+    "pt": {"intro": "À nossa frente: {name}, {kind}.", "name": "À nossa frente: {name}.", "year": "Construído em {y}.",
+           "heritage": "É um monumento classificado.", "ele": "Altitude {e} metros.",
+           "kind": {"castle": "castelo", "palace": "palácio", "ruins": "ruínas", "church": "igreja", "monastery": "mosteiro", "museum": "museu",
+                    "memorial": "monumento", "viewpoint": "miradouro", "peak": "cume", "sight": "ponto de interesse"}},
+    "nl": {"intro": "Voor ons: {name}, {kind}.", "name": "Voor ons: {name}.", "year": "Gebouwd in {y}.",
+           "heritage": "Het is een beschermd monument.", "ele": "Hoogte {e} meter.",
+           "kind": {"castle": "kasteel", "palace": "paleis", "ruins": "ruïne", "church": "kerk", "monastery": "klooster", "museum": "museum",
+                    "memorial": "monument", "viewpoint": "uitzichtpunt", "peak": "top", "sight": "bezienswaardigheid"}},
+    "en": {"intro": "Coming up: {name}, {kind}.", "name": "Coming up: {name}.", "year": "Built in {y}.",
+           "heritage": "It is a listed monument.", "ele": "{e} metres above the sea.",
+           "kind": {"castle": "a castle", "palace": "a palace", "ruins": "ruins", "church": "a church", "monastery": "a monastery",
+                    "museum": "a museum", "memorial": "a memorial", "viewpoint": "a viewpoint", "peak": "a peak", "sight": "a landmark"}},
+}
+
+
+def pois_query(lat, lon):
+    """The sights, schools and venues round a point in one Overpass request (several outputs: each list has its own cap)."""
+    def a(r):
+        return f"around:{int(r)},{lat:.4f},{lon:.4f}"
+    s, sc, v = a(SIGHTS_M), a(SCHOOLS_M), a(VENUES_M)
+    return ("[out:json][timeout:45];("
+            f'nwr[tourism~"^(attraction|museum|viewpoint|gallery|zoo|theme_park)$"][name]({s});'
+            f'nwr[historic~"^(castle|fort|manor|palace|monastery|ruins|city_gate|tower|archaeological_site|church|citywalls)$"][name]({s});'
+            f'nwr[historic~"^(monument|memorial)$"][name][wikidata]({s});'
+            f"nwr[amenity=place_of_worship][name][wikidata]({s});"
+            f"node[natural=peak][name]({s});"
+            ");out tags center 1500;"
+            f"nwr[amenity=school][name]({sc});out tags center 300;"
+            f"nwr[amenity=place_of_worship][name]({v});out tags center {POIS_VENUES_MAX * 2};"
+            f'nwr[amenity~"^(events_venue|community_centre|restaurant)$"][name]({v});out tags center {POIS_VENUES_MAX * 3};'
+            f"nwr[leisure=stadium][name]({v});out tags center {POIS_VENUES_MAX};"
+            f'nwr[railway~"^(station|halt)$"][name][station!=subway]({v});out tags center {POIS_VENUES_MAX};'
+            f"nwr[tourism=hotel][name]({v});out tags center {POIS_VENUES_MAX};")
+
+
+def pois_key(lat, lon):
+    snap5 = lambda x: round(round(x / POIS_CELL_DEG) * POIS_CELL_DEG, 4)
+    return f"pois1_{snap5(lat):.2f}_{snap5(lon):.2f}"
+
+
+def sight_kind(tg):
+    """castle | palace | ruins | monastery | museum | church | memorial | viewpoint | peak | sight, or None (not a sight)."""
+    h, t = tg.get("historic"), tg.get("tourism")
+    if h in ("castle", "fort"):
+        if tg.get("ruins") == "yes" or tg.get("castle_type") == "ruins":
+            return "ruins"
+        return "palace" if tg.get("castle_type") in ("palace", "manor", "stately", "chateau") else "castle"
+    if h in ("manor", "palace"):
+        return "palace"
+    if h == "ruins":
+        return "ruins"
+    if h == "monastery":
+        return "monastery"
+    if t in ("museum", "gallery"):
+        return "museum"
+    if h in ("monument", "memorial"):
+        return "memorial"
+    if h == "church" or tg.get("amenity") == "place_of_worship":
+        return "church"
+    if t == "viewpoint":
+        return "viewpoint"
+    if tg.get("natural") == "peak":
+        return "peak"
+    if t in ("attraction", "zoo", "theme_park") or h in ("city_gate", "tower", "archaeological_site", "citywalls"):
+        return "sight"
+    return None
+
+
+def year_of(value):
+    """The year of a start_date-like tag ("1890", "1890-05-01", "~1540", "before 1600"), else None (centuries are left out)."""
+    m = re.search(r"(?<!\d)(\d{3,4})(?!\d)", str(value or ""))
+    if not m:
+        return None
+    y = int(m.group(1))
+    return y if 800 <= y <= datetime.date.today().year else None
+
+
+def _ele(value):
+    try:
+        return int(round(float(str(value).split()[0].replace(",", "."))))
+    except (ValueError, IndexError):
+        return None
+
+
+def _poi_base(e, tg):
+    lat, lon = e.get("lat"), e.get("lon")
+    if lat is None and e.get("center"):
+        lat, lon = e["center"].get("lat"), e["center"].get("lon")
+    if lat is None or lon is None:
+        return None
+    return {"id": f"{(e.get('type') or 'n')[0]}{e.get('id')}", "name": tg["name"].strip(), "lat": round(lat, 6), "lon": round(lon, 6)}
+
+
+def slim_pois(text, lat, lon):
+    """{"sights": [..best first], "schools": [..nearest first], "venues": {kind: [..nearest first]}} of a pois answer."""
+    sights, schools, venues, seen = [], [], {}, set()
+    for e in json.loads(text).get("elements", []):
+        tg = e.get("tags") or {}
+        if not (tg.get("name") or "").strip():
+            continue
+        base = _poi_base(e, tg)
+        if not base:
+            continue
+        d = int(_dist_m(lat, lon, base["lat"], base["lon"]))
+        key = base["id"]
+        kind = sight_kind(tg)
+        if kind and ("s", key) not in seen and (kind != "church" or tg.get("wikidata") or tg.get("historic") == "church"):
+            seen.add(("s", key))
+            rank = SIGHT_RANK[kind] + (3 if tg.get("wikidata") else 0) + (2 if tg.get("wikipedia") else 0)
+            rank += (2 if tg.get("heritage") else 0) + (1 if tg.get("description") else 0)
+            rank += 1 if tg.get("tourism") == "attraction" and kind != "sight" else 0
+            ele = _ele(tg.get("ele")) if kind == "peak" else None
+            if ele and ele >= 1000:
+                rank += 1
+            s = dict(base, kind=kind, rank=rank, dist=d)
+            for k, src in (("wd", "wikidata"), ("wp", "wikipedia")):
+                if re.match(r"^(Q\d+|[a-z\-]{2,12}:.+)$", str(tg.get(src) or "")):
+                    s[k] = tg[src]
+            y = year_of(tg.get("start_date") or tg.get("construction_date"))
+            if y:
+                s["year"] = y
+            if ele:
+                s["ele"] = ele
+            if tg.get("heritage"):
+                s["heritage"] = True
+            if tg.get("description"):
+                s["desc"] = " ".join(str(tg["description"]).split())[:160]
+            sights.append(s)
+        if tg.get("amenity") == "school" and ("school", key) not in seen:
+            seen.add(("school", key))
+            schools.append(dict(base, kind="school", dist=d))
+        vk = None
+        if tg.get("amenity") == "place_of_worship":
+            vk = "church"
+        elif tg.get("amenity") in ("events_venue", "community_centre", "restaurant"):
+            vk = "hall"
+        elif tg.get("leisure") == "stadium":
+            vk = "stadium"
+        elif tg.get("railway") in ("station", "halt"):
+            vk = "station"
+        elif tg.get("tourism") == "hotel":
+            vk = "hotel"
+        if vk and (vk, key) not in seen:
+            seen.add((vk, key))
+            venues.setdefault(vk, []).append(dict(base, kind=vk, dist=d))
+    sights.sort(key=lambda s: (-s["rank"], s["dist"], s["id"]))
+    schools.sort(key=lambda s: (s["dist"], s["id"]))
+    for k in venues:
+        venues[k].sort(key=lambda s: (s["dist"], s["id"]))
+        venues[k] = venues[k][:POIS_VENUES_MAX]
+    return json.dumps({"sights": sights[:POIS_SIGHTS_MAX], "schools": schools[:POIS_SCHOOLS_MAX], "venues": venues},
+                      separators=(",", ":"), ensure_ascii=False)
+
+
+def wiki_lang(lang):
+    """The Wikipedia of an announcer's language ("de_AT" -> "de", "en_GB" -> "en", "nl_BE" -> "nl"); None without one."""
+    if not lang:
+        return None
+    w = str(lang).split("_")[0].lower()
+    return w if re.match(r"^[a-z]{2,3}$", w) else None
+
+
+def first_sentences(text, limit=WIKI_CHARS):
+    """The first sentence or two of an article's summary, said aloud: no brackets (pronunciations, other names), at most `limit`."""
+    s = str(text or "")
+    for _ in range(2):
+        s = re.sub(r"\s*\([^()]*\)", "", s)
+    s = re.sub(r"\s*\[[^\]]*\]", "", s)
+    s = " ".join(s.split())
+    pieces = re.split(r"(?<=\w{3}[.!?])\s+", s)
+    sentences = []
+    for p in pieces:                               # ("sv. Jan", "St. Vitus": a short word before the dot is not an end)
+        if sentences and not (p[:1].isupper() or p[:1].isdigit()):
+            sentences[-1] += " " + p
+        else:
+            sentences.append(p)
+    out = ""
+    for p in sentences:
+        if not out:
+            out = p
+        elif len(out) + 1 + len(p) <= limit:
+            out += " " + p
+        else:
+            break
+    if len(out) > limit:
+        cut = out[:limit]
+        cut = cut[:max(cut.rfind(","), cut.rfind(" "))] if " " in cut else cut
+        out = cut.rstrip(" ,;:") + "."
+    return out.strip()
+
+
+def _fold_word(w):
+    return fold(w.split()[-1]) if w else ""
+
+
+def tour_text(lang, s, extract=None):
+    """What the tour guide says about a sight in the announcer's language `lang`: its name and kind, then the article's first
+    sentences, else its year, height, description and whether it is a listed monument (the map's tags)."""
+    w = TOUR_WORDS.get(lang) or TOUR_WORDS.get((wiki_lang(lang) or ""))
+    name = s.get("name") or ""
+    parts = []
+    kind = w and w["kind"].get(s.get("kind"))
+    if w and kind and _fold_word(kind) not in fold(name):
+        parts.append(w["intro"].format(name=name, kind=kind))
+    elif w:
+        parts.append(w["name"].format(name=name))
+    else:
+        parts.append(name + ".")
+    if extract:
+        parts.append(extract)
+    else:
+        if w and s.get("year"):
+            parts.append(w["year"].format(y=s["year"]))
+        if w and s.get("ele") and s.get("kind") == "peak":
+            parts.append(w["ele"].format(e=s["ele"]))
+        if s.get("desc"):
+            d = s["desc"].rstrip(" .")
+            parts.append(d[:1].upper() + d[1:] + ".")
+        if w and s.get("heritage"):
+            parts.append(w["heritage"])
+    out = ""
+    for p in parts:
+        if not out:
+            out = p
+        elif len(out) + 1 + len(p) <= TOUR_TEXT_MAX:
+            out += " " + p
+    return out[:TOUR_TEXT_MAX]
+
+
+def wiki_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=WIKI_TIMEOUT_S) as r:
+        return r.read(512 * 1024).decode("utf-8")
+
+
+def wiki_summary(service, wl, s, getter=None):
+    """The first sentences of the Wikipedia article of sight `s` in the language `wl` ('' when there is none), kept a month
+    (an article that does not exist is remembered too). RuntimeError when Wikipedia cannot be reached."""
+    getter = getter or getattr(service, "wiki_getter", None) or wiki_get
+    title = None
+    wp = str(s.get("wp") or "")
+    if wp.startswith(wl + ":"):
+        title = wp[len(wl) + 1:].strip()
+    elif s.get("wd"):
+        key = f"wd_{s['wd']}_{wl}"
+        cached, age = service.cache.get(key)
+        if cached is not None and age is not None and age < WIKI_TTL_S:
+            title = cached or None
+        else:
+            try:
+                q = urllib.parse.urlencode({"action": "wbgetentities", "ids": s["wd"], "props": "sitelinks",
+                                            "sitefilter": f"{wl}wiki", "format": "json"})
+                d = json.loads(getter(f"https://www.wikidata.org/w/api.php?{q}"))
+            except (urllib.error.URLError, OSError, ValueError, TimeoutError) as e:
+                raise RuntimeError(f"wikidata: {type(e).__name__}")
+            link = (((d.get("entities") or {}).get(s["wd"]) or {}).get("sitelinks") or {}).get(f"{wl}wiki") or {}
+            title = link.get("title") or None
+            service.cache.put(key, title or "")
+    if not title:
+        return ""
+    key = "wiki_" + wl + "_" + hashlib.sha1(title.encode("utf-8")).hexdigest()[:16]
+    cached, age = service.cache.get(key)
+    if cached is not None and age is not None and age < WIKI_TTL_S:
+        return cached
+    url = f"https://{wl}.wikipedia.org/api/rest_v1/page/summary/" + urllib.parse.quote(title.replace(" ", "_"), safe="")
+    try:
+        d = json.loads(getter(url))
+        text = "" if d.get("type") == "disambiguation" else first_sentences(d.get("extract") or "")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise RuntimeError(f"wikipedia: HTTP {e.code}")
+        text = ""
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError) as e:
+        raise RuntimeError(f"wikipedia: {type(e).__name__}")
+    service.cache.put(key, text)
+    return text
+
+
+# ---- when Overpass does not answer: the sights from Wikidata, the schools and venues from Photon ---------------------------------
+# The public Overpass servers are often overloaded for minutes or hours (2026-11-30: every mirror 502 or timed out for a tiny query).
+# Then /v1/pois takes the sights from Wikipedia and Wikidata (the articles of the country's Wikipedia with a place within 10 km,
+# MediaWiki's geosearch; which of them are sights of the classes a tour ranks, one SPARQL over those articles: a query round a point
+# with wikibase:around took 15-30 s and more in a city, 2026-11-30) and the schools and venues from Photon's reverse
+# geocoder (OpenStreetMap data too). Such an answer is kept a day only, so the map's own data replaces it as soon as Overpass is back.
+POIS_OVERPASS_S = 45              # Overpass gets this much of the request's BUDGET_S; the way round has the rest
+POIS_OVERPASS_REST_S = 300        # after Overpass failed a pois request: it is not asked for one again for this long
+POIS_FALLBACK_TTL_S = 86400
+WIKI_GEO_M = 10000                # Wikipedia's geosearch takes at most this radius ...
+WIKI_GEO_MAX = 500                # ... and this many articles (nearest first)
+WIKI_GEO_TRIES, WIKI_GEO_AGAIN_S = 3, 2.0
+WIKIDATA_SPARQL = "https://query.wikidata.org/sparql"
+WIKIDATA_TIMEOUT_S = 30
+PHOTON_REVERSE = "https://photon.komoot.io/reverse"
+PHOTON_REVERSE_TIMEOUT_S = 12
+_pois_state = {"overpass_down_until": 0.0}
+# Wikidata class -> the kind of sight (sight_kind's kinds). A palace (Q16560: a town palace, "palác") and a fortification (Q57821: any
+# wall or bunker) are no "zámek" / castle for the guide (2026-11-30, Praha: 44 palaces, a guard house "hrad")
+WD_CLASSES = {
+    "Q23413": "castle", "Q57831": "castle", "Q751876": "palace", "Q879050": "palace", "Q16560": "sight", "Q57821": "sight",
+    "Q17715832": "ruins", "Q109607": "ruins", "Q44613": "monastery", "Q33506": "museum", "Q207694": "museum",
+    "Q16970": "church", "Q108325": "church", "Q2977": "church", "Q4989906": "memorial", "Q5003624": "memorial",
+    "Q1440300": "viewpoint", "Q8502": "peak", "Q207326": "peak", "Q54050": "peak", "Q570116": "sight", "Q12518": "sight",
+    "Q43501": "sight",
+}
+# Photon's osm_tag filters per kind of venue (and the schools)
+PHOTON_KINDS = {
+    "school": ["amenity:school"], "church": ["amenity:place_of_worship"],
+    "hall": ["amenity:events_venue", "amenity:community_centre", "amenity:restaurant"], "stadium": ["leisure:stadium"],
+    "station": ["railway:station", "railway:halt"], "hotel": ["tourism:hotel"],
+}
+
+
+def wiki_geosearch_url(wl, lat, lon):
+    """The articles of the country's Wikipedia with a place within WIKI_GEO_M of a point, nearest first (MediaWiki's geosearch)."""
+    return f"https://{wl}.wikipedia.org/w/api.php?" + urllib.parse.urlencode({
+        "action": "query", "list": "geosearch", "gscoord": f"{lat:.5f}|{lon:.5f}", "gsradius": WIKI_GEO_M, "gslimit": WIKI_GEO_MAX,
+        "format": "json"})
+
+
+def wiki_geo_get(url):
+    return json.loads(wiki_get(url))
+
+
+def article_iri(wl, title):
+    """The IRI Wikidata keeps for an article (MediaWiki's wfUrlencode: these characters stay as they are)."""
+    return f"https://{wl}.wikipedia.org/wiki/" + urllib.parse.quote(title.replace(" ", "_"), safe=";@$!*(),/~:")
+
+
+def wikidata_query(wl, titles):
+    """The SPARQL that finds which of these articles are sights (of WD_CLASSES): one row per item and class."""
+    arts = " ".join("<" + article_iri(wl, t) + ">" for t in titles)
+    classes = " ".join("wd:" + q for q in WD_CLASSES)
+    return ("SELECT ?article ?item ?class ?herit ?inception ?ele WHERE { VALUES ?article { %s } ?article schema:about ?item ."
+            " VALUES ?class { %s } ?item wdt:P31 ?class . OPTIONAL { ?item wdt:P1435 ?herit . }"
+            " OPTIONAL { ?item wdt:P571 ?inception . } OPTIONAL { ?item wdt:P2044 ?ele . } }") % (arts, classes)
+
+
+def sparql_post(query):
+    req = urllib.request.Request(WIKIDATA_SPARQL, data=urllib.parse.urlencode({"query": query}).encode(),
+                                 headers={"User-Agent": UA, "Accept": "application/sparql-results+json"})
+    with urllib.request.urlopen(req, timeout=WIKIDATA_TIMEOUT_S) as r:
+        return json.loads(r.read(MAX_BYTES).decode("utf-8"))
+
+
+def wikidata_sights(geo, data, lat, lon, wl):
+    """The sights (as slim_pois gives them) of the geosearch answer `geo` and the SPARQL answer `data`: one per item, its kind
+    (a château that is a castle too: a palace), named as its article (without the "(town)" of a title), best first."""
+    pages = {}
+    for p in ((geo or {}).get("query") or {}).get("geosearch") or []:
+        if p.get("title") and p.get("lat") is not None and p.get("lon") is not None:
+            pages[p["title"]] = (p["lat"], p["lon"])
+    items = {}
+    for row in (data or {}).get("results", {}).get("bindings", []):
+        v = {k: (row.get(k) or {}).get("value") for k in ("article", "item", "class", "herit", "inception", "ele")}
+        q = (v["item"] or "").rsplit("/", 1)[-1]
+        kind = WD_CLASSES.get((v["class"] or "").rsplit("/", 1)[-1])
+        title = urllib.parse.unquote((v["article"] or "").rsplit("/wiki/", 1)[-1]).replace("_", " ")
+        if not (re.match(r"^Q\d+$", q) and kind and title in pages):
+            continue
+        it = items.get(q)
+        if not it:
+            la, lo = pages[title]
+            name = re.sub(r"\s*\([^()]*\)$", "", title).strip() or title
+            it = items[q] = {"id": q, "name": name, "lat": round(la, 6), "lon": round(lo, 6), "wd": q, "wp": wl + ":" + title,
+                             "dist": int(_dist_m(lat, lon, la, lo)), "kinds": set()}
+        it["kinds"].add(kind)
+        if q and (v["class"] or "").endswith("/Q751876"):
+            it["chateau"] = True
+        if v["herit"]:
+            it["heritage"] = True
+        y = year_of(v["inception"])
+        if y and "year" not in it:
+            it["year"] = y
+        e = _ele(v["ele"]) if v["ele"] else None
+        if e and "ele" not in it:
+            it["ele"] = e
+    out = []
+    for it in items.values():
+        kinds = it.pop("kinds")
+        it["kind"] = max(kinds, key=lambda k: SIGHT_RANK[k])
+        base = SIGHT_RANK[it["kind"]]
+        if it.pop("chateau", False):
+            # a château is often a castle in Wikidata too, and the other way round (Pražský hrad): its name says which it is
+            castleWord = _fold_word(((TOUR_WORDS.get(wl) or {}).get("kind") or {}).get("castle") or "")
+            it["kind"] = "castle" if castleWord and castleWord in fold(it["name"]) else "palace"
+        rank = base + 3 + 2 + (2 if it.get("heritage") else 0)
+        if it["kind"] != "peak":
+            it.pop("ele", None)
+        elif (it.get("ele") or 0) >= 1000:
+            rank += 1
+        it["rank"] = rank
+        out.append(it)
+    out.sort(key=lambda s: (-s["rank"], s["dist"], s["id"]))
+    return out[:POIS_SIGHTS_MAX]
+
+
+def wikipedia_sights(lat, lon, wl, geo_get=None, sparql=None, sleep=time.sleep):
+    """The sights round a point from Wikipedia's geosearch and Wikidata's classes (two requests, a few seconds). The search is
+    asked once more after a short wait when it says it is too busy (2026-11-30: "cirrussearch-too-busy-error", fine a moment later)."""
+    geo = None
+    for n in range(WIKI_GEO_TRIES):
+        geo = (geo_get or wiki_geo_get)(wiki_geosearch_url(wl, lat, lon))
+        if isinstance((geo or {}).get("query"), dict):
+            break
+        if n + 1 < WIKI_GEO_TRIES:
+            sleep(WIKI_GEO_AGAIN_S)
+    if not isinstance((geo or {}).get("query"), dict):          # (an error of the API comes as HTTP 200: never kept as "nothing here")
+        raise RuntimeError("wikipedia geosearch: " + str(((geo or {}).get("error") or {}).get("code") or "no answer"))
+    titles = [p["title"] for p in ((geo or {}).get("query") or {}).get("geosearch") or [] if p.get("title")]
+    if not titles:
+        return []
+    return wikidata_sights(geo, (sparql or sparql_post)(wikidata_query(wl, titles)), lat, lon, wl)
+
+
+def photon_reverse_url(lat, lon, tags, km, limit):
+    qs = urllib.parse.urlencode([("lat", f"{lat:.5f}"), ("lon", f"{lon:.5f}"), ("radius", int(km)), ("limit", int(limit))] +
+                                [("osm_tag", t) for t in tags])
+    return f"{PHOTON_REVERSE}?{qs}"
+
+
+def photon_reverse_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=PHOTON_REVERSE_TIMEOUT_S) as r:
+        return json.loads(r.read(MAX_BYTES).decode("utf-8"))
+
+
+def photon_places(data, lat, lon, kind):
+    """[{id, name, lat, lon, kind, dist}] of a Photon reverse answer, nearest first, each place once."""
+    out, seen = [], set()
+    for f in (data or {}).get("features", []):
+        pr = f.get("properties") or {}
+        try:
+            lo, la = f["geometry"]["coordinates"][:2]
+        except (KeyError, TypeError, ValueError):
+            continue
+        name = (pr.get("name") or "").strip()
+        if not name or (kind == "station" and pr.get("osm_value") == "station" and pr.get("osm_key") != "railway"):
+            continue
+        pid = f"{str(pr.get('osm_type') or 'N')[:1].lower()}{pr.get('osm_id')}"
+        if pid in seen:
+            continue
+        seen.add(pid)
+        out.append({"id": pid, "name": name, "lat": round(la, 6), "lon": round(lo, 6), "kind": kind, "dist": int(_dist_m(lat, lon, la, lo))})
+    out.sort(key=lambda s: (s["dist"], s["id"]))
+    return out
+
+
+def pois_fallback(lat, lon, wl, deadline, sparql=None, reverse=None, clock=time.monotonic, geo_get=None):
+    """(answer as slim_pois gives it + "source", complete): Wikidata for the sights, Photon for the schools and venues, asked side by
+    side (at most three requests at once) until `deadline`. RuntimeError when nothing came at all."""
+    global _photon_down_until
+    reverse = reverse or photon_reverse_get
+    jobs = {}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+    try:
+        jobs["sights"] = pool.submit(wikipedia_sights, lat, lon, wl, geo_get, sparql)
+        photon_ok = reverse is not photon_reverse_get or time.monotonic() >= _photon_down_until
+        if photon_ok:
+            for kind, tags in PHOTON_KINDS.items():
+                km = SCHOOLS_M / 1000 if kind == "school" else VENUES_M / 1000
+                limit = POIS_SCHOOLS_MAX if kind == "school" else POIS_VENUES_MAX
+                jobs[kind] = pool.submit(reverse, photon_reverse_url(lat, lon, tags, km, limit))
+        concurrent.futures.wait(list(jobs.values()), timeout=max(1.0, deadline - clock()))
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    out = {"sights": [], "schools": [], "venues": {}, "source": {"sights": "wikipedia", "schools": "photon", "venues": "photon"}}
+    errors, got = [], 0
+    for key, fut in jobs.items():
+        if not fut.done() or fut.cancelled():
+            errors.append(f"{key}: no answer in time")
+            continue
+        try:
+            data = fut.result()
+        except Exception as e:                     # (any failure of one source leaves the others)
+            errors.append(f"{key}: {type(e).__name__} {str(e)[:80]}")
+            if key != "sights" and reverse is photon_reverse_get:
+                _photon_down_until = time.monotonic() + PHOTON_COOLDOWN_S
+            continue
+        got += 1
+        if key == "sights":
+            out["sights"] = data
+        elif key == "school":
+            out["schools"] = photon_places(data, lat, lon, "school")[:POIS_SCHOOLS_MAX]
+        else:
+            places = photon_places(data, lat, lon, key)[:POIS_VENUES_MAX]
+            if places:
+                out["venues"][key] = places
+    if not photon_ok:
+        errors.append("photon: resting after a failure")
+    if got == 0:
+        raise RuntimeError("the way round Overpass failed too: " + "; ".join(errors[:4]))
+    if errors:
+        say("pois fallback: " + "; ".join(errors[:6]))
+    return out, not errors
+
+
+def pois_base(service, lat, lon, lang, clock=time.monotonic):
+    """(text of slim_pois' answer with "source", cached): Overpass's (kept a week), else the way round it (kept a day)."""
+    c = POIS_CELL_DEG
+    slat, slon = round(round(lat / c) * c, 4), round(round(lon / c) * c, 4)
+    key = pois_key(lat, lon)
+    start = clock()
+    text, age = service.cache.get(key)
+    if text is not None and age is not None and age < service.ttl:
+        return text, True
+    wl = wiki_lang(lang) or "en"
+    fkey = "pois1fb_" + wl + key[len("pois1"):]
+    ftext, fage = service.cache.get(fkey)
+    if ftext is not None and fage is not None and fage < POIS_FALLBACK_TTL_S:
+        return ftext, True
+    resting = time.monotonic() < _pois_state["overpass_down_until"]
+    if resting and text is not None:
+        return text, True                          # (an old copy of the map's answer while Overpass rests)
+    if not resting:
+        up = (lambda q: fetch_upstream(q, budget=POIS_OVERPASS_S)) if service.upstream is fetch_upstream else None
+        try:
+            return service.get(key, pois_query(slat, slon), post=lambda t: slim_pois(t, slat, slon), upstream=up)
+        except Abandoned:
+            raise
+        except RuntimeError as e:
+            _pois_state["overpass_down_until"] = time.monotonic() + POIS_OVERPASS_REST_S
+            say(f"pois: Overpass failed ({str(e)[:120]}): Wikidata and Photon instead")
+    wanted = getattr(CURRENT, "wanted", None)
+    if wanted and not wanted():
+        raise Abandoned("nobody waits for it any more")
+    getters = getattr(service, "pois_getters", None) or {}
+    out, complete = pois_fallback(slat, slon, wl, start + BUDGET_S, sparql=getters.get("sparql"), reverse=getters.get("reverse"),
+                                  clock=clock, geo_get=getters.get("geo"))
+    ftext = json.dumps(out, separators=(",", ":"), ensure_ascii=False)
+    if complete:
+        service.cache.put(fkey, ftext)
+    return ftext, False
+
+
+def find_pois(service, lat, lon, lang, clock=time.monotonic):
+    """(text, cached): the sights (each with the guide's text `say` and its `credit`), schools and venues round a point. The
+    Wikipedia summaries of the best sights near the point are asked within WIKI_BUDGET_S, only while the game waits."""
+    text, cached = pois_base(service, lat, lon, lang)
+    d = json.loads(text)
+    sights = d.get("sights") or []
+    for s in sights:
+        s["dist"] = int(_dist_m(lat, lon, s["lat"], s["lon"]))
+    wl = wiki_lang(lang)
+    asked = got = 0
+    down = False
+    if wl:
+        wanted = getattr(CURRENT, "wanted", None)
+        best = sorted((s for s in sights if (s.get("wd") or s.get("wp")) and s["dist"] <= SIGHTS_M),
+                      key=lambda s: (-s["rank"], s["dist"]))[:WIKI_TOP]
+        deadline = clock() + WIKI_BUDGET_S
+        for s in best:
+            if time.monotonic() < _wiki["down_until"] or clock() > deadline or (wanted and not wanted()):
+                down = down or time.monotonic() < _wiki["down_until"]
+                break
+            asked += 1
+            try:
+                ex = wiki_summary(service, wl, s)
+            except RuntimeError as e:
+                _wiki["down_until"] = time.monotonic() + WIKI_COOLDOWN_S
+                say(f"pois: {e}; no Wikipedia for {WIKI_COOLDOWN_S} s")
+                down = True
+                break
+            if ex:
+                s["extract"] = ex
+                got += 1
+    src = d.get("source") or {"sights": "overpass", "schools": "overpass", "venues": "overpass"}
+    fromMap = src.get("sights") == "overpass"
+    for s in sights:
+        ex = s.pop("extract", None)
+        s["say"] = tour_text(lang, s, ex)
+        s["credit"] = "wikipedia" if ex else ("osm" if fromMap else "wikidata")      # (Wikidata's facts are CC0: nothing to credit)
+    out = {"sights": sights, "schools": d.get("schools") or [], "venues": d.get("venues") or {}, "lang": lang, "source": src,
+           "wiki": {"lang": wl, "asked": asked, "got": got, "down": down}}
+    return json.dumps(out, separators=(",", ":"), ensure_ascii=False), cached
+
+
 # ---- HTTP -----------------------------------------------------------------------------------------------------------
 
 def host_ok(host_header, port):
@@ -3799,6 +4479,19 @@ def make_handler(service, port):
                     if not (-85 <= lat <= 85 and -180 <= lon <= 180):
                         return self.fail(400, "lat / lon out of range")
                     text, cached = find_depot(service, lat, lon)
+                    return self.send_json(200, b'{"ok":true,"cached":' + (b"true" if cached else b"false") + b',"data":' + text.encode("utf-8") + b"}")
+                if u.path == "/v1/pois":                    # plan 014: sights (with the guide's texts), schools, venues
+                    lat, lon = float(q["lat"][0]), float(q["lon"][0])
+                    if not (-85 <= lat <= 85 and -180 <= lon <= 180):
+                        return self.fail(400, "lat / lon out of range")
+                    lang = q.get("lang", [""])[0]
+                    if lang not in PHRASES:
+                        cc = q.get("cc", [""])[0]
+                        if not cc and service.places.base:
+                            near = service.places.countries_near(lat, lon)
+                            cc = near[0] if near else ""
+                        lang = announce_lang(cc, lat, lon, q.get("ui", [""])[0]) or "en_GB"
+                    text, cached = find_pois(service, lat, lon, lang)
                     return self.send_json(200, b'{"ok":true,"cached":' + (b"true" if cached else b"false") + b',"data":' + text.encode("utf-8") + b"}")
                 if u.path in ("/v1/voice", "/v1/say"):
                     lat = float(q["lat"][0]) if q.get("lat") else None
